@@ -3,23 +3,23 @@
      has never seen the project should understand what the model is for and when not to
      trust it. -->
 
-# Model card: credit-risk (draft)
+# Model card: credit-risk
 
-Team: 2 · Last updated: 11/22
+Team: 2 · Last updated: 11/29
 
 ## Model details
 
 | | |
 |---|---|
-| Registered model | `credit-risk`, version 1, alias `staging` (`models:/credit-risk@staging`) |
+| Registered model | `credit-risk`, version 1, alias `staging` (`models:/credit-risk@staging`), the champion. Version 2 (alias `challenger`) was trained in Week 7 and **not promoted** (see Version history) |
 | Algorithm | Histogram gradient boosting (`hist_gradient_boosting`), tuned with Optuna (study `hgb-tuning`, best of 30 trials), wrapped in **isotonic calibration** |
 | Key settings | learning rate 0.0164, 200 iterations, 4 leaf nodes, min 181 samples per leaf |
 | Features | 164 (application fields plus aggregates from bureau, previous applications, POS/cash, installments and credit card tables) |
 | Output | Estimated probability that the applicant will have payment difficulties (default) |
 | Decision threshold | **0.085**: score ≥ 0.085 → reject, otherwise approve |
 | How the threshold was chosen | It minimises expected cost on calibrated **out-of-fold training scores**, with approving a defaulter costing 10 and rejecting a good payer costing 1. The break-even risk for 10:1 costs is 1/11 ≈ 0.091, and the cost search landed at 0.085. The validation split was not used, so its results stay unbiased. |
-| Live service | Cloud Run, `https://credit-risk-api-480708713552.us-central1.run.app` (`/predict`); p95 latency about 90 ms over the network |
-| Owner | Team 2 (Rithvik, Jayden) |
+| Live service | Cloud Run, `https://credit-risk-api-7b7so7xvaa-uc.a.run.app` (`/predict`); p95 latency about 90 ms over the network. It loads the bundle from `gs://credit-risk-models-team2/models/v1` (`/model-info` reports version 1, threshold 0.085) |
+| Owner | Team 2 (Rithvik, Jayden, Govardhan) |
 
 ## Intended use
 
@@ -92,6 +92,44 @@ of 0.5, 0.810 when every applicant is approved, and 0.919 when every applicant i
   (+0.026) and over a tuned decision tree (+0.033, paired CI [−0.023, 0.093]) is **not
   statistically conclusive**. With 81 defaulters, a handful of applicants can move every
   metric, and the cost at the threshold could change noticeably on new data.
+
+### Live performance (production batches with real outcomes)
+
+The predictions the live service logged, joined with the true outcomes (version 1, threshold
+0.085, [outcomes.md](../reports/retrain/outcomes.md)):
+
+| Applicants | n | Default rate | AUC | Cost per applicant | Approval | Bad rate among approved |
+|---|---|---|---|---|---|---|
+| validation | 1000 | 8.1% | 0.736 | 0.564 | 72.9% | 4.7% |
+| batch 1 | 986 | 9.9% | 0.737 | 0.649 | 72.0% | 5.9% |
+| batch 2 | 1000 | 16.0% | 0.704 | **0.908** | 69.1% | **10.0%** |
+
+Batch 1 performed like validation. On batch 2, the batch with the broken income field and
+the missing `EXT_SOURCE_3` values (see Monitoring), the default rate doubled. The model barely
+reacted (mean score 0.081 → 0.089). As a result, cost rose above our 0.70 limit and above the
+0.81 cost of approving everyone, and the bad rate among approved applicants more than doubled.
+
+## Version history
+
+| Version | Trained on | Threshold | Status |
+|---|---|---|---|
+| 1 | 4,000 training applicants | 0.085 | **Champion, serving** (Weeks 5–7) |
+| 2 | 4,000 training + 1,436 labelled production applicants (batches 1–2) | 0.075 | Challenger, **kept out** (Week 7) |
+
+Version 2 was not promoted, for three reasons:
+
+- **No difference from version 1 is real.** On validation it was +0.008 AUC
+  [−0.021, +0.038] and −0.033 cost [−0.124, +0.062]. On 564 held-out recent applicants it
+  was −0.014 AUC [−0.041, +0.016] and +0.035 cost [−0.089, +0.133]. Every interval includes
+  zero.
+- **It would approve far fewer applicants:** 55% against 73% on validation.
+- **It failed the quality gate.** The income-monotonicity model test, a documented known
+  failure, unexpectedly passed. The likely reason is that the model learned
+  "low income = risky" from batch 2's broken incomes.
+
+The full reasoning is in [decision_record.md](decision_record.md). Rolling back takes
+about a minute: point Cloud Run's `MODEL_BUCKET` at an earlier `models/vN/` folder (see
+[runbook.md](runbook.md)). We rehearsed it on 2026-11-23.
 
 ## Explanations
 
@@ -166,22 +204,30 @@ actually saw, the probability, the decision, and the threshold.
     `CREDIT_INCOME_RATIO` (0.26).
   - `EXT_SOURCE_3` (PSI 0.53), whose missing share rose from 20% to 54%.
   - This pattern suggests an upstream income scaling change and a failing external-score
-    feed. Approval fell to 69.1%, but the score PSI stayed small (0.012). That small score
-    shift does not show that the model is still accurate.
+    feed. Approval fell to 69.1%, but the score PSI stayed small (0.012). The outcomes later
+    confirmed that decisions got much worse (cost 0.908, see Live performance). A small score
+    shift is therefore no evidence that the model is still accurate.
 
-**Alerts (proposed thresholds):**
+**Automated alerts (running hourly since Week 7):** Cloud Scheduler calls a private
+drift-check function. It reads the last 60 minutes of prediction logs and needs at least 100
+predictions. It checks the top 20 SHAP features plus `AMT_INCOME_TOTAL`, `EXT_SOURCE_3`,
+`ANNUITY_INCOME_RATIO` and `CREDIT_INCOME_RATIO`. It alerts when:
 
-- **Major drift:** any feature with PSI ≥ 0.25 → investigate the upstream data before
-  trusting the decisions.
-- **Moderate drift:** three or more features with PSI ≥ 0.10 → review.
-- **Missing values:** a key feature's missing share (`EXT_SOURCE_1/2/3`, income) rises by more
-  than 10 points → check the data feed.
-- **Approval rate:** moves by more than 5 points from 72.9%, or the score PSI is ≥ 0.10.
-- **Fairness:** the lowest/highest approval ratio by gender or age band falls below 0.8.
-  Once outcomes arrive, the FPR gap is tracked with Wilson intervals.
-- **Logging gaps:** logged predictions fall short of requests served. Batch 1 was missing 14.
+- a watched feature has **PSI ≥ 0.25**;
+- a watched feature's **missing share rises by ≥ 10 points** over training;
+- the **score PSI is ≥ 0.25**.
 
-Details are in [monitoring_report.md](monitoring_report.md).
+An alert logs a `drift_alert` and starts the retrain build, with a 6-hour cooldown. The
+build retrains, gates and compares the challenger, and it switches the live model only if
+the decision is to promote. In the batch 3 rehearsal (incomes ×0.7) the alerts fired and
+the build decided **keep**. See [automation.md](automation.md) and
+[runbook.md](runbook.md). A drift alert caused by a data bug should be fixed upstream; the
+runbook says to cancel the retrain in that case.
+
+**Still manual (proposed in Week 6):** approval-rate moves of more than 5 points, fairness
+(approval ratio by gender or age band below 0.8), logging gaps (batch 1 was missing 14
+predictions), and realised performance once outcomes mature. Details are in
+[monitoring_report.md](monitoring_report.md).
 
 ## Limitations
 
@@ -195,9 +241,12 @@ Details are in [monitoring_report.md](monitoring_report.md).
   income. Batch 2 shows that a change in income scaling, or a failing `EXT_SOURCE_3` feed,
   changes decisions quietly. The model still returns a confident-looking score. Missing values
   are imputed, not flagged to the user.
-- **Unknown live performance:** repayment outcomes take months to arrive, so live AUC, cost
-  and calibration are unknown. Monitoring currently only shows that inputs and scores changed,
-  not whether decisions got worse.
+- **Live performance arrives late:** repayment outcomes take months to arrive. For our two
+  labelled batches they showed that batch 2 broke the cost limit (0.908), but in real use
+  that would be known only long after the decisions were made. Between outcome reports,
+  the drift checks show only that inputs changed, not whether decisions got worse.
+- **Retraining is not a fix for bad data:** a model retrained on batch 2 (version 2) learned
+  from the broken income field. Data problems must be fixed upstream before retraining.
 - **Threshold:** the threshold depends on the assumed 10:1 cost ratio. If the true costs
   differ, the threshold is wrong. There is no "manual review" band yet.
 - **Not a real lender's model:** no legal review, no adverse-action process, and not
